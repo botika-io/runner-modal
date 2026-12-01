@@ -8,6 +8,7 @@ import pytest
 
 import runner_modal
 from runner_modal import Runner
+from runner_modal.control_plane import ControlPlane
 from runner_modal.entrypoint import (
     JIT_CONFIG_ENV,
     JOB_SPEC_ENV,
@@ -280,15 +281,9 @@ def test_runner_create_mounts_registration_and_webhook_secrets_in_controller(
         patch.object(Runner, "docker_image", return_value=recipe) as docker,
         patch.object(Runner, "control_plane_image", return_value=MagicMock()),
         patch("runner_modal.runner.modal.App.lookup", return_value=MagicMock()),
-        patch(
-            "runner_modal.runner.modal.concurrent",
-            side_effect=lambda **kw: lambda f: f,
-        ),
-        patch(
-            "runner_modal.runner.modal.asgi_app",
-            side_effect=lambda **kw: lambda f: f,
-        ),
-        patch.object(app, "function", return_value=lambda f: f) as register,
+        patch("runner_modal.runner.modal.concurrent") as concurrent,
+        patch.object(app, "cls", return_value=lambda c: c) as register,
+        patch.object(app, "function", return_value=lambda f: f),
     ):
         out = Runner.create(
             app=app,
@@ -316,15 +311,65 @@ def test_runner_create_mounts_registration_and_webhook_secrets_in_controller(
         assert runner_handle.meta.memory == (8192, 16384)
         assert runner_handle.meta.runtime == "vm"
         assert runner_handle.meta.job_timeout == 4 * 60 * 60
-        assert register.call_args.kwargs["timeout"] == 300
         assert docker.call_count == (0 if custom_image else 1)
         persist.assert_called_once()
+        register.assert_called_once()
+        assert register.call_args.kwargs["timeout"] == 300
         assert register.call_args.kwargs["secrets"] == [github, webhook]
-        assert register.call_args.kwargs["name"] == "webhook"
+        assert register.call_args.kwargs["env"] == {"RUNNER_MODAL_NAME": "acme"}
         assert "gpu" not in register.call_args.kwargs
         assert "cpu" not in register.call_args.kwargs
         assert register.call_args.kwargs["min_containers"] == 0
         assert register.call_args.kwargs["buffer_containers"] == 1
+        concurrent.assert_called_once_with(max_inputs=20)
+        concurrent.return_value.assert_called_once_with(ControlPlane)
+
+
+@pytest.mark.parametrize("period", [120, None])
+def test_runner_create_schedules_reconcile_without_secrets(
+    period: int | None,
+) -> None:
+    app = MagicMock()
+    app.name = "acme-ci"
+    github = MagicMock()
+    github.name = "github-token"
+    webhook = MagicMock()
+    webhook.name = "github-webhook"
+    runner_handle = Runner.from_name("acme", create_if_missing=True)
+
+    with (
+        patch.object(Runner, "from_name", return_value=runner_handle),
+        patch.object(runner_handle, "hydrate"),
+        patch.object(runner_handle, "persist_meta"),
+        patch.object(Runner, "control_plane_image", return_value=MagicMock()),
+        patch("runner_modal.runner.modal.App.lookup", return_value=MagicMock()),
+        patch("runner_modal.runner.modal.concurrent"),
+        patch("runner_modal.runner.modal.Period") as every,
+        patch.object(app, "cls", return_value=lambda c: c),
+        patch.object(app, "function", return_value=lambda f: f) as register,
+    ):
+        Runner.create(
+            app=app,
+            name="acme",
+            github_secret=github,
+            webhook_secret=webhook,
+            repositories=["acme/api"],
+            labels=["self-hosted", "modal", "acme"],
+            job_image=MagicMock(),
+            reconcile_period=period,
+        )
+
+    if period is None:
+        register.assert_not_called()
+        return
+    register.assert_called_once()
+    trigger = register.call_args.kwargs
+    assert trigger["name"] == "reconcile"
+    every.assert_called_once_with(seconds=120)
+    assert trigger["schedule"] is every.return_value
+    assert "secrets" not in trigger
+    assert trigger["env"] == {"RUNNER_MODAL_APP": "acme-ci"}
+    assert trigger["max_containers"] == 1
 
 
 def test_runner_create_rejects_empty_labels_and_repositories() -> None:
